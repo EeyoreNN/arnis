@@ -107,6 +107,27 @@ pub(crate) struct WorldMetadata {
     pub max_geo_lon: f64,
 }
 
+/// A banner marker recorded during world generation for embedding into map data files.
+struct BannerMarker {
+    name: String,
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+/// A single map tile to be written as a map_N.dat file.
+struct MapTile {
+    id: i32,
+    center_x: i32,
+    center_z: i32,
+    banners: Vec<(String, i32, i32, i32)>, // (name, x, y, z)
+}
+
+/// Plan for map .dat files produced before save, consumed after.
+struct MapPlan {
+    tiles: Vec<MapTile>,
+}
+
 /// The main world editor struct for placing blocks and saving worlds.
 ///
 /// The lifetime `'a` is tied to the `XZBBox` reference, which defines
@@ -118,6 +139,8 @@ pub struct WorldEditor<'a> {
     llbbox: LLBBox,
     ground: Option<Arc<Ground>>,
     format: WorldFormat,
+    /// Banner positions collected during generation for pre-populating map .dat files.
+    banner_markers: Vec<BannerMarker>,
     /// Optional level name for Bedrock worlds (e.g., "Arnis World: New York City")
     #[cfg(feature = "bedrock")]
     bedrock_level_name: Option<String>,
@@ -139,6 +162,7 @@ impl<'a> WorldEditor<'a> {
             llbbox,
             ground: None,
             format: WorldFormat::JavaAnvil,
+            banner_markers: Vec::new(),
             #[cfg(feature = "bedrock")]
             bedrock_level_name: None,
             #[cfg(feature = "bedrock")]
@@ -169,6 +193,7 @@ impl<'a> WorldEditor<'a> {
             llbbox,
             ground: None,
             format,
+            banner_markers: Vec::new(),
             #[cfg(feature = "bedrock")]
             bedrock_level_name,
             #[cfg(feature = "bedrock")]
@@ -349,6 +374,14 @@ impl<'a> WorldEditor<'a> {
         );
         let banner_with_props = BlockWithProperties::new(WHITE_BANNER, Some(Value::Compound(props)));
         self.set_block_with_properties_absolute(banner_with_props, x, absolute_y, z, None, None);
+
+        // Record for map .dat file generation
+        self.banner_markers.push(BannerMarker {
+            name: name.to_string(),
+            x,
+            y: absolute_y,
+            z,
+        });
     }
 
     /// Adds an entity at the given coordinates (Y is ground-relative).
@@ -824,6 +857,14 @@ impl<'a> WorldEditor<'a> {
             }
         );
 
+        // Pre-place the map chest into the in-memory world before saving,
+        // so it gets included in the region files.
+        let map_plan = if self.format == WorldFormat::JavaAnvil && !self.banner_markers.is_empty() {
+            Some(self.plan_map_data())
+        } else {
+            None
+        };
+
         // Compact sections before saving: collapses uniform Full(Vec) sections
         // (e.g. all-STONE from --fillground) back to Uniform, freeing ~4 KiB each.
         self.world.compact_sections();
@@ -846,6 +887,13 @@ impl<'a> WorldEditor<'a> {
                 }
             }
             WorldFormat::BedrockMcWorld => self.save_bedrock(),
+        }
+
+        // Write map .dat files to disk (after region save, since these are separate files)
+        if let Some(plan) = map_plan {
+            if let Err(e) = self.write_map_data_files(&plan) {
+                eprintln!("Warning: Failed to generate map data files: {e}");
+            }
         }
 
         Ok(())
@@ -899,6 +947,166 @@ impl<'a> WorldEditor<'a> {
             self.ground.clone(),
         )
         .write_world(&self.world, self.xzbbox, &self.llbbox)
+    }
+
+    /// Computes the set of map tiles, places a chest with filled map items into
+    /// the in-memory world, and returns the plan for later .dat file writing.
+    fn plan_map_data(&mut self) -> MapPlan {
+        let min_x = self.xzbbox.min_x();
+        let max_x = self.xzbbox.max_x();
+        let min_z = self.xzbbox.min_z();
+        let max_z = self.xzbbox.max_z();
+
+        let map_size: i32 = 128;
+        let grid_min_x = (min_x >> 7) << 7;
+        let grid_min_z = (min_z >> 7) << 7;
+        let grid_max_x = (max_x >> 7) << 7;
+        let grid_max_z = (max_z >> 7) << 7;
+
+        let mut tiles = Vec::new();
+        let mut map_id: i32 = 0;
+
+        let mut cx = grid_min_x;
+        while cx <= grid_max_x {
+            let mut cz = grid_min_z;
+            while cz <= grid_max_z {
+                let center_x = cx + map_size / 2;
+                let center_z = cz + map_size / 2;
+
+                let banners: Vec<(String, i32, i32, i32)> = self
+                    .banner_markers
+                    .iter()
+                    .filter(|b| {
+                        b.x >= cx && b.x < cx + map_size && b.z >= cz && b.z < cz + map_size
+                    })
+                    .map(|b| (b.name.clone(), b.x, b.y, b.z))
+                    .collect();
+
+                if !banners.is_empty() {
+                    tiles.push(MapTile {
+                        id: map_id,
+                        center_x,
+                        center_z,
+                        banners,
+                    });
+                    map_id += 1;
+                }
+
+                cz += map_size;
+            }
+            cx += map_size;
+        }
+
+        // Place a chest with filled map items at the world center
+        if !tiles.is_empty() {
+            let mut map_items: Vec<HashMap<String, Value>> = Vec::new();
+            for tile in &tiles {
+                if map_items.len() >= 27 {
+                    break;
+                }
+                let mut item = HashMap::new();
+                item.insert(
+                    "id".to_string(),
+                    Value::String("minecraft:filled_map".to_string()),
+                );
+                item.insert("Slot".to_string(), Value::Byte(map_items.len() as i8));
+                item.insert("Count".to_string(), Value::Byte(1));
+                let mut components = HashMap::new();
+                components.insert("minecraft:map_id".to_string(), Value::Int(tile.id));
+                item.insert("components".to_string(), Value::Compound(components));
+                map_items.push(item);
+            }
+
+            let chest_x = (min_x + max_x) / 2;
+            let chest_z = (min_z + max_z) / 2;
+            self.set_chest_with_items(chest_x, 2, chest_z, map_items);
+        }
+
+        MapPlan { tiles }
+    }
+
+    /// Writes the map .dat files and idcounts.dat to the world's data/ directory.
+    fn write_map_data_files(&self, plan: &MapPlan) -> Result<(), Box<dyn std::error::Error>> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        if plan.tiles.is_empty() {
+            return Ok(());
+        }
+
+        let data_dir = self.world_dir.join("data");
+        std::fs::create_dir_all(&data_dir)?;
+
+        let mut max_id: i32 = 0;
+
+        for tile in &plan.tiles {
+            let banner_list: Vec<Value> = tile
+                .banners
+                .iter()
+                .map(|(name, x, y, z)| {
+                    let mut marker = HashMap::new();
+                    marker.insert("Color".to_string(), Value::String("white".to_string()));
+                    marker.insert(
+                        "Name".to_string(),
+                        Value::String(format!("{{\"text\":\"{name}\"}}")),
+                    );
+                    let mut pos = HashMap::new();
+                    pos.insert("X".to_string(), Value::Int(*x));
+                    pos.insert("Y".to_string(), Value::Int(*y));
+                    pos.insert("Z".to_string(), Value::Int(*z));
+                    marker.insert("Pos".to_string(), Value::Compound(pos));
+                    Value::Compound(marker)
+                })
+                .collect();
+
+            let mut map_data = HashMap::new();
+            map_data.insert("scale".to_string(), Value::Byte(0));
+            map_data.insert("dimension".to_string(), Value::Int(0));
+            map_data.insert("trackingPosition".to_string(), Value::Byte(0));
+            map_data.insert("unlimitedTracking".to_string(), Value::Byte(0));
+            map_data.insert("locked".to_string(), Value::Byte(1));
+            map_data.insert("xCenter".to_string(), Value::Int(tile.center_x));
+            map_data.insert("zCenter".to_string(), Value::Int(tile.center_z));
+            map_data.insert("banners".to_string(), Value::List(banner_list));
+            map_data.insert(
+                "colors".to_string(),
+                Value::ByteArray(fastnbt::ByteArray::new(vec![0i8; 16384])),
+            );
+            map_data.insert("DataVersion".to_string(), Value::Int(3700));
+
+            let mut root = HashMap::new();
+            root.insert("data".to_string(), Value::Compound(map_data));
+
+            let serialized = fastnbt::to_bytes(&root)?;
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&serialized)?;
+            let compressed = encoder.finish()?;
+            std::fs::write(data_dir.join(format!("map_{}.dat", tile.id)), compressed)?;
+
+            if tile.id > max_id {
+                max_id = tile.id;
+            }
+        }
+
+        // Write idcounts.dat
+        let mut id_data = HashMap::new();
+        id_data.insert("map".to_string(), Value::Int(max_id));
+        let mut id_root = HashMap::new();
+        id_root.insert("data".to_string(), Value::Compound(id_data));
+        id_root.insert("DataVersion".to_string(), Value::Int(3700));
+
+        let serialized = fastnbt::to_bytes(&id_root)?;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&serialized)?;
+        let compressed = encoder.finish()?;
+        std::fs::write(data_dir.join("idcounts.dat"), compressed)?;
+
+        println!(
+            "  Generated {} map data file(s) with street name markers",
+            plan.tiles.len()
+        );
+
+        Ok(())
     }
 
     /// Saves world metadata to a JSON file

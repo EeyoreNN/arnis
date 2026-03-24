@@ -2,11 +2,9 @@ use crate::args::Args;
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::coordinate_system::cartesian::XZPoint;
-use crate::deterministic_rng::coord_rng;
 use crate::floodfill_cache::FloodFillCache;
 use crate::osm_parser::{ProcessedElement, ProcessedWay};
 use crate::world_editor::WorldEditor;
-use rand::Rng;
 use std::collections::HashMap;
 
 /// Type alias for highway connectivity map
@@ -163,8 +161,6 @@ fn generate_highways_internal(
             let mut block_range: i32 = 2;
             let mut add_stripe = false;
             let mut add_outline = false;
-            let mut add_sidewalks = false;
-            let mut randomize_surface = false;
             let scale_factor = args.scale;
 
             // Check if this is a bridge - bridges need special elevation handling
@@ -205,7 +201,6 @@ fn generate_highways_internal(
                 "footway" | "pedestrian" => {
                     block_type = GRAY_CONCRETE;
                     block_range = 1;
-                    randomize_surface = true;
                 }
                 "path" => {
                     block_type = DIRT_PATH;
@@ -214,21 +209,16 @@ fn generate_highways_internal(
                 "motorway" | "primary" | "trunk" => {
                     block_range = 5;
                     add_stripe = true;
-                    add_sidewalks = true;
                 }
                 "secondary" => {
                     block_range = 4;
                     add_stripe = true;
-                    add_sidewalks = true;
                 }
                 "tertiary" => {
                     add_stripe = true;
-                    add_sidewalks = true;
                 }
                 "track" => {
-                    block_type = COARSE_DIRT;
                     block_range = 1;
-                    randomize_surface = true;
                 }
                 "service" => {
                     block_type = GRAY_CONCRETE;
@@ -250,21 +240,6 @@ fn generate_highways_internal(
                     block_range = 1;
                 }
 
-                "residential" | "unclassified" => {
-                    add_sidewalks = true;
-                    randomize_surface = true;
-                    if let Some(lanes) = element.tags().get("lanes") {
-                        if lanes == "2" {
-                            block_range = 3;
-                            add_stripe = true;
-                            add_outline = true;
-                        } else if lanes != "1" {
-                            block_range = 4;
-                            add_stripe = true;
-                            add_outline = true;
-                        }
-                    }
-                }
                 _ => {
                     if let Some(lanes) = element.tags().get("lanes") {
                         if lanes == "2" {
@@ -513,57 +488,24 @@ fn generate_highways_internal(
                                             None,
                                         );
                                     }
+                                } else if use_absolute_y {
+                                    editor.set_block_absolute(
+                                        block_type,
+                                        set_x,
+                                        current_y,
+                                        set_z,
+                                        None,
+                                        Some(&[BLACK_CONCRETE, WHITE_CONCRETE]),
+                                    );
                                 } else {
-                                    // Apply surface randomization for certain road types
-                                    let actual_block = if randomize_surface {
-                                        let mut srng = coord_rng(set_x, set_z, 77);
-                                        match highway_type.as_str() {
-                                            "track" => {
-                                                if srng.random_range(0..100) < 40 {
-                                                    DIRT_PATH
-                                                } else {
-                                                    COARSE_DIRT
-                                                }
-                                            }
-                                            "footway" | "pedestrian" => {
-                                                if srng.random_range(0..100) < 10 {
-                                                    STONE
-                                                } else {
-                                                    block_type
-                                                }
-                                            }
-                                            _ => {
-                                                // Residential/unclassified: subtle wear
-                                                if srng.random_range(0..100) < 8 {
-                                                    GRAY_CONCRETE
-                                                } else {
-                                                    block_type
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        block_type
-                                    };
-
-                                    if use_absolute_y {
-                                        editor.set_block_absolute(
-                                            actual_block,
-                                            set_x,
-                                            current_y,
-                                            set_z,
-                                            None,
-                                            Some(&[BLACK_CONCRETE, WHITE_CONCRETE]),
-                                        );
-                                    } else {
-                                        editor.set_block(
-                                            actual_block,
-                                            set_x,
-                                            current_y,
-                                            set_z,
-                                            None,
-                                            Some(&[BLACK_CONCRETE, WHITE_CONCRETE]),
-                                        );
-                                    }
+                                    editor.set_block(
+                                        block_type,
+                                        set_x,
+                                        current_y,
+                                        set_z,
+                                        None,
+                                        Some(&[BLACK_CONCRETE, WHITE_CONCRETE]),
+                                    );
                                 }
 
                                 // Add stone brick foundation underneath elevated highways/bridges for thickness
@@ -699,28 +641,6 @@ fn generate_highways_internal(
                             stripe_length += 1;
                             if stripe_length >= dash_length + gap_length {
                                 stripe_length = 0;
-                            }
-                        }
-
-                        // Add sidewalks along the edges of the road (ground level only)
-                        if add_sidewalks && current_y == 0 && !use_absolute_y {
-                            let sidewalk_offset = block_range + 1;
-                            for &(sdx, sdz) in &[
-                                (-sidewalk_offset, 0),
-                                (sidewalk_offset, 0),
-                                (0, -sidewalk_offset),
-                                (0, sidewalk_offset),
-                            ] {
-                                let sw_x = x + sdx;
-                                let sw_z = z + sdz;
-                                editor.set_block(
-                                    STONE_BLOCK_SLAB,
-                                    sw_x,
-                                    1,
-                                    sw_z,
-                                    Some(&[GRASS_BLOCK, DIRT, COARSE_DIRT, PODZOL]),
-                                    None,
-                                );
                             }
                         }
                     }
